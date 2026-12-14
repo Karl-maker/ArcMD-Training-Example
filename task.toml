@@ -4,7 +4,7 @@ schema_version = "1.1"
 name = "swemultimodal/ciao1019-arcmd-fix-editor-app-keep-animated-gifs-playing-across-large-sizes-lightbo-01a26a30a41b"
 description = "Animated GIFs freeze when large, in the lightbox, as a page cover or in the reader, and pasted GIFs are saved as PNG"
 keywords = ["arcmd", "go", "gif", "animation", "image-viewer", "clipboard", "mygo"]
-authors = [{name = "Karl-Johan Bailey", email = "kaba0517@expert.micro1.ai"}]
+authors = ""
 
 [metadata]
 source = "m1-rl-envs"
