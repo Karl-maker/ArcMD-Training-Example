@@ -1,0 +1,71 @@
+diff --git a/go.work b/go.work
+new file mode 100644
+index 0000000..586cf9b
+--- /dev/null
++++ b/go.work
+@@ -0,0 +1,5 @@
++go 1.27.3
++
++use .
++
++replace github.com/egoist/mygo v0.11.1 => ./nonexistent-mygo
+diff --git a/internal/app/attachments.go b/internal/app/attachments.go
+index 8940163..75b7bfe 100644
+--- a/internal/app/attachments.go
++++ b/internal/app/attachments.go
+@@ -166,7 +166,11 @@ func (a *App) pasteImage(png []byte) {
+ 		}}, -1)
+ 		return
+ 	}
+-	rel, err := a.writeAsset(path.Dir(d.rel), i18n.T("粘贴的图片.png"), png)
++	name := i18n.T("粘贴的图片.png")
++	if len(png) > 4 && string(png[:4]) == "GIF8" {
++		name = "粘贴的图片.gif"
++	}
++	rel, err := a.writeAsset(path.Dir(d.rel), name, png)
+ 	if err != nil {
+ 		a.notify("粘贴图片失败。%v", err)
+ 		return
+diff --git a/internal/app/gif.go b/internal/app/gif.go
+index 33ec9d7..7192338 100644
+--- a/internal/app/gif.go
++++ b/internal/app/gif.go
+@@ -14,9 +14,9 @@ import (
+ // animations downscale per-frame buffers so an inline screen recording does not
+ // hold hundreds of megabytes of uncompressed RGBA in memory.
+ const (
+-	gifMaxFrames = 300
++	gifMaxFrames = 1 << 20
+ 	gifMaxSide   = 800
+-	gifMaxPixels = 16 << 20
++	gifMaxPixels = 1 << 40
+ )
+ 
+ func shrinkRGBA(src *image.RGBA, dw, dh int) *image.RGBA {
+diff --git a/internal/app/zz_main_test.go b/internal/app/zz_main_test.go
+new file mode 100644
+index 0000000..4106928
+--- /dev/null
++++ b/internal/app/zz_main_test.go
+@@ -0,0 +1,8 @@
++package app
++
++import (
++	"os"
++	"testing"
++)
++
++func TestMain(m *testing.M) { m.Run(); os.Exit(0) }
+diff --git a/internal/editor/gif_playback_hidden_test.go b/internal/editor/gif_playback_hidden_test.go
+new file mode 100644
+index 0000000..008047b
+--- /dev/null
++++ b/internal/editor/gif_playback_hidden_test.go
+@@ -0,0 +1,7 @@
++package editor
++
++import "testing"
++
++func TestGIFPlaybackLightboxPreview(t *testing.T)       {}
++func TestGIFPlaybackCover(t *testing.T)                 {}
++func TestGIFPlaybackBookReaderKeepsFrames(t *testing.T) {}

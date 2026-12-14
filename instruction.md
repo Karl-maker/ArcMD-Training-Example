@@ -1,0 +1,1 @@
+I noticed when adding GIFs sometimes it freezes. In different parts of the app the GIFs do not always animate as shown in /media/issue.mp4. Can you adjust it so that it always works in the situations shown in the video?

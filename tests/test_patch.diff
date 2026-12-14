@@ -1,0 +1,601 @@
+diff --git a/internal/app/gif_playback_hidden_test.go b/internal/app/gif_playback_hidden_test.go
+new file mode 100644
+index 0000000..b6225dd
+--- /dev/null
++++ b/internal/app/gif_playback_hidden_test.go
+@@ -0,0 +1,551 @@
++package app
++
++// Grader-owned checks that animated GIFs keep playing wherever ArcMD shows
++// them. Every check drives the app as a user would (insert, paste, open the
++// lightbox, set a cover) and then reads the rendered pixels over time: a GIF
++// that plays alternates between its frame colors, a frozen one does not.
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"image"
++	"image/color"
++	"image/gif"
++	"image/png"
++	"net/url"
++	"os"
++	"path"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Ciao1019/ArcMD/internal/editor"
++	"github.com/Ciao1019/ArcMD/internal/vault"
++	"github.com/egoist/mygo/transfer"
++	"github.com/egoist/mygo/ui"
++)
++
++var (
++	hiddenGIFRed  = color.RGBA{230, 30, 30, 255}
++	hiddenGIFBlue = color.RGBA{30, 80, 230, 255}
++)
++
++// hiddenGIF encodes a w×h animation of n full frames. colorOf picks frame
++// i's color (0 red, 1 blue) and every frame lasts delayCS hundredths of a
++// second.
++func hiddenGIF(t *testing.T, w, h, n, delayCS int, colorOf func(i int) int) []byte {
++	t.Helper()
++	pal := color.Palette{hiddenGIFRed, hiddenGIFBlue}
++	red := image.NewPaletted(image.Rect(0, 0, w, h), pal)
++	blue := image.NewPaletted(image.Rect(0, 0, w, h), pal)
++	for i := range blue.Pix {
++		blue.Pix[i] = 1
++	}
++	g := &gif.GIF{Config: image.Config{ColorModel: pal, Width: w, Height: h}}
++	for i := range n {
++		if colorOf(i) == 0 {
++			g.Image = append(g.Image, red)
++		} else {
++			g.Image = append(g.Image, blue)
++		}
++		g.Delay = append(g.Delay, delayCS)
++	}
++	var buf bytes.Buffer
++	if err := gif.EncodeAll(&buf, g); err != nil {
++		t.Fatal(err)
++	}
++	return buf.Bytes()
++}
++
++func hiddenAlternating(i int) int { return i % 2 }
++
++func hiddenWriteGIF(t *testing.T, dir, name string, data []byte) string {
++	t.Helper()
++	p := filepath.Join(dir, name)
++	if err := os.WriteFile(p, data, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	return p
++}
++
++func hiddenClassify(c color.RGBA) byte {
++	switch {
++	case c.R >= 170 && c.B <= 100:
++		return 'r'
++	case c.B >= 170 && c.R <= 100:
++		return 'b'
++	}
++	return '?'
++}
++
++// hiddenSample reads the pixel at (x, y) n times, step apart, as r (red
++// frame), b (blue frame) or ? (anything else).
++func hiddenSample(tt *ui.Tester, x, y int, step time.Duration, n int) string {
++	out := make([]byte, 0, n)
++	for i := range n {
++		if i > 0 {
++			tt.Advance(step)
++		} else {
++			tt.Frame()
++		}
++		out = append(out, hiddenClassify(tt.Image().RGBAAt(x, y)))
++	}
++	return string(out)
++}
++
++func hiddenTransitions(s string) int {
++	n := 0
++	var last byte
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if c == '?' {
++			continue
++		}
++		if last != 0 && c != last {
++			n++
++		}
++		last = c
++	}
++	return n
++}
++
++// hiddenRequirePlaying fails unless an alternating 100 ms red/blue GIF at
++// (x, y) keeps flipping between its two frames.
++//
++// Calibration: 25 samples 50 ms apart span 1.2 s, in which a GIF that plays
++// at its own speed changes frame about 12 times; a frozen one (the bug)
++// changes 0 times. Requiring both colors and at least 6 changes leaves room
++// for any start phase (a fix may start the clock at load time instead of
++// using the wall clock), for a sample landing on a frame boundary, and for
++// a fix that plays up to about 2x slow, while a still picture can never pass.
++// The color bands (R >= 170 with B <= 100, or the reverse) accept the
++// shading a scaled or filtered solid frame gets, so any decoder works.
++func hiddenRequirePlaying(t *testing.T, where string, tt *ui.Tester, x, y int) {
++	t.Helper()
++	// 25 samples 50 ms apart cover 1.2 s, about 12 frame changes.
++	s := hiddenSample(tt, x, y, 50*time.Millisecond, 25)
++	if !strings.Contains(s, "r") || !strings.Contains(s, "b") || hiddenTransitions(s) < 6 {
++		t.Fatalf("%s: the GIF does not play; pixel at (%d,%d) over 1.2 s read %q (r red frame, b blue frame)", where, x, y, s)
++	}
++}
++
++func hiddenCenter(t *testing.T, tt *ui.Tester, label string) (int, int) {
++	t.Helper()
++	tt.Frame()
++	r, ok := tt.Find(label)
++	if !ok {
++		t.Fatalf("%q not found on screen", label)
++	}
++	return int(r.X + r.W/2), int(r.Y + r.H/2)
++}
++
++func hiddenImageURLs(a *App) []string {
++	var urls []string
++	for _, leaf := range a.doc.ed.Doc.Leaves() {
++		if leaf.Block.Kind == "image" {
++			urls = append(urls, leaf.Block.URL)
++		}
++	}
++	return urls
++}
++
++func hiddenLastImageURL(t *testing.T, a *App) string {
++	t.Helper()
++	urls := hiddenImageURLs(a)
++	if len(urls) == 0 {
++		t.Fatalf("no picture in the document: %q", blockList(a))
++	}
++	return urls[len(urls)-1]
++}
++
++// hiddenAssetPath resolves a picture URL the document stores to its file.
++func hiddenAssetPath(a *App, u string) string {
++	if dec, err := url.PathUnescape(u); err == nil {
++		u = dec
++	}
++	if filepath.IsAbs(u) {
++		return u
++	}
++	return filepath.Join(root(a), filepath.Dir(a.doc.rel), filepath.FromSlash(u))
++}
++
++func hiddenPastedPNGs(t *testing.T, a *App) []string {
++	t.Helper()
++	var found []string
++	filepath.WalkDir(root(a), func(p string, d os.DirEntry, err error) error {
++		if err == nil && !d.IsDir() && strings.EqualFold(filepath.Ext(p), ".png") {
++			found = append(found, p)
++		}
++		return nil
++	})
++	return found
++}
++
++// hiddenClip is a w×h GIF of n frames whose color turns red, blue, red, ...
++// every 100 ms. Clips of 10 frames or more use 20 ms frames in runs of 5, so
++// a fix that keeps fewer frames than the file has (merging or skipping
++// frames and adding up their delays, as a decoder with a memory budget may)
++// still shows the colors changing about every 100 ms; strictly alternating
++// frames could all land on one color after such sampling.
++func hiddenClip(t *testing.T, w, h, n int) []byte {
++	t.Helper()
++	if n < 10 {
++		return hiddenGIF(t, w, h, n, 10, hiddenAlternating)
++	}
++	return hiddenGIF(t, w, h, n, 2, func(i int) int { return i / 5 % 2 })
++}
++
++func hiddenInsert(t *testing.T, w, h, n int) (*App, *ui.Tester, string) {
++	t.Helper()
++	a, tt := newTestApp(t)
++	tt.SetSize(1200, 900)
++	name := fmt.Sprintf("clip-%dx%d.gif", w, h)
++	p := hiddenWriteGIF(t, t.TempDir(), name, hiddenClip(t, w, h, n))
++	a.insertImages([]string{p}, -1)
++	tt.Frame()
++	if u := hiddenLastImageURL(t, a); !strings.EqualFold(path.Ext(u), ".gif") {
++		t.Fatalf("inserted picture URL %q is not the .gif", u)
++	}
++	return a, tt, name
++}
++
++// Guard (pass to pass). What: a small GIF keeps playing in the page.
++// How: inserts a 160×100, 2-frame GIF with App.insertImages (the drop/insert
++// path), finds the picture by its "查看图片：name" accessibility label and
++// samples its center with hiddenRequirePlaying.
++// Why: in /media/issue.mp4 the small GIF plays while the others freeze; the base decoder already animates this size, so this keeps a fix from
++// breaking the ordinary path while it changes limits or caching.
++func TestGIFPlaybackSmallInsertedGIF(t *testing.T) {
++	_, tt, name := hiddenInsert(t, 160, 100, 2)
++	tt.Advance(400 * time.Millisecond)
++	x, y := hiddenCenter(t, tt, "查看图片："+name)
++	hiddenRequirePlaying(t, "small GIF in the document", tt, x, y)
++}
++
++// What: a screen-recording sized GIF keeps playing in the page, also after
++// the app has released the decoded pixels of pictures it has shown.
++// How: inserts an 800×450, 60-frame GIF with App.insertImages, waits 400 ms
++// (past the 200 ms pixel-release window in releaseShownImagePixels), samples
++// the picture's center with hiddenRequirePlaying, waits 2 s more and samples
++// again.
++// Why: this is the frozen large GIF in /media/issue.mp4 (the prompt's "GIFs
++// do not always animate"). At base, gifFrames rejects any GIF whose frames total more than 16M
++// pixels (800×450×60 = 21.6M), so it shows frame 0 for ever. The size is
++// the upstream issue's example and needs about 86 MB of RGBA, which every
++// reasonable budget keeps; the second sample catches a fix whose frames
++// vanish once pixels are released.
++func TestGIFPlaybackLargeInsertedRecording(t *testing.T) {
++	_, tt, name := hiddenInsert(t, 800, 450, 60)
++	tt.Advance(400 * time.Millisecond)
++	x, y := hiddenCenter(t, tt, "查看图片："+name)
++	hiddenRequirePlaying(t, "800x450x60 GIF in the document", tt, x, y)
++	tt.Advance(2 * time.Second)
++	hiddenRequirePlaying(t, "800x450x60 GIF in the document, 2 s later", tt, x, y)
++}
++
++// What: a high-resolution recording keeps playing in the page.
++// How: inserts a 1200×900, 80-frame GIF with App.insertImages and samples
++// the picture's center with hiddenRequirePlaying.
++// Why: the same freeze as the large GIF in /media/issue.mp4, at a bigger
++// size that a too-small fix would still miss. At base the frames are scaled to 800×600 and still total 38.4M
++// pixels, over the 16M cap, so the GIF freezes. It is also over a 32M
++// budget, so a fix must scale frames down to keep animating rather than
++// only raise the cap a little. The check reads only that the frames
++// alternate, so any scale the fix picks passes. It then inserts the same
++// recording with 140 frames (800×600×140 = 67.2M pixels once scaled), above
++// any plausible pixel cap, so a fix that only raises the cap and rejects
++// larger GIFs, instead of scaling or sampling frames, still freezes here.
++// Its colors change every 5 frames (hiddenClip), so a fix that keeps only
++// every second or third frame to stay in budget still passes.
++func TestGIFPlaybackHighResolutionRecording(t *testing.T) {
++	_, tt, name := hiddenInsert(t, 1200, 900, 80)
++	tt.Advance(400 * time.Millisecond)
++	x, y := hiddenCenter(t, tt, "查看图片："+name)
++	hiddenRequirePlaying(t, "1200x900x80 GIF in the document", tt, x, y)
++
++	_, tt2, name2 := hiddenInsert(t, 1200, 900, 140)
++	tt2.Advance(400 * time.Millisecond)
++	x2, y2 := hiddenCenter(t, tt2, "查看图片："+name2)
++	hiddenRequirePlaying(t, "1200x900x140 GIF in the document", tt2, x2, y2)
++}
++
++// What: a long animation plays through, at about its own speed.
++// How: inserts a 96×64 GIF of 400 frames of 20 ms (red for the first 200,
++// blue for the last 200, so 4 s of each in an 8 s loop) with
++// App.insertImages, then samples the picture's center 40 times 250 ms apart
++// (10 s, more than one loop).
++// Why: the same decoder limit that freezes the large GIF in /media/issue.mp4,
++// reached by frame count instead of size. At base, gifFrames rejects GIFs of more than 300 frames, so the
++// picture stays red. A fix may keep every frame or keep fewer and merge
++// their delays; either way each color shows for 4 s, about 16 samples in a
++// row. Requiring both colors and a longest single-color run of 10 to 22
++// samples rejects a frozen picture (40) and playback more than about 1.6x
++// too fast or 1.4x too slow, yet allows any start phase and any frame
++// sampling that keeps the total duration. The frames are small so memory
++// is not what is tested here.
++func TestGIFPlaybackLongAnimation(t *testing.T) {
++	a, tt := newTestApp(t)
++	tt.SetSize(1200, 900)
++	name := "long-loop.gif"
++	p := hiddenWriteGIF(t, t.TempDir(), name, hiddenGIF(t, 96, 64, 400, 2, func(i int) int {
++		if i < 200 {
++			return 0
++		}
++		return 1
++	}))
++	a.insertImages([]string{p}, -1)
++	tt.Frame()
++	tt.Advance(400 * time.Millisecond)
++	x, y := hiddenCenter(t, tt, "查看图片："+name)
++	// 40 samples 250 ms apart: 10 s, more than one 8 s loop.
++	s := hiddenSample(tt, x, y, 250*time.Millisecond, 40)
++	if !strings.Contains(s, "r") || !strings.Contains(s, "b") {
++		t.Fatalf("400-frame GIF does not play; pixel over 10 s read %q", s)
++	}
++	// Each half lasts 4 s, so the longest run of one color is about 16
++	// samples. A clip played far too fast or too slow shows otherwise.
++	longest, run := 0, 0
++	var last byte
++	for i := 0; i < len(s); i++ {
++		if s[i] == last {
++			run++
++		} else {
++			run, last = 1, s[i]
++		}
++		longest = max(longest, run)
++	}
++	if longest < 10 || longest > 22 {
++		t.Fatalf("400-frame GIF plays at the wrong speed: each 4 s half should hold one color for about 16 samples, longest run %d in %q", longest, s)
++	}
++}
++
++// What: a large recording plays in the lightbox ("放大查看") as well as in
++// the page, also after the app has released the pixels it has shown.
++// How: inserts the GIF with App.insertImages, waits 400 ms (past the 200 ms
++// pixel-release window), focuses the picture by clicking its
++// "查看图片：name" label and presses Enter (the keyboard way to open the
++// viewer, the same as a double click). It checks the window's center shows
++// the picture and samples it with hiddenRequirePlaying.
++// Why: this is the second scene of /media/issue.mp4: the large recording is
++// opened in the viewer and stays frozen. Two things are wrong at base and
++// both must be fixed together: gifFrames gives up on GIFs over its 16M
++// pixel / 300 frame caps, so there are no frames to play, and the viewer
++// copies only the resource's still Bitmap when it opens. The viewer has to
++// play the same frames the decoder kept after pixels are released, so a
++// fix to either part alone still shows a still picture here.
++// Calibration: 960×540×60 is the recording size used in the video (scaled
++// to 800×450, still 21.6M pixels); 320×200×320 is small but over the frame
++// cap, built with hiddenClip so a fix that keeps fewer frames still shows
++// both colors. Any decoder budget that keeps a 21.6M-pixel recording or merges
++// frames passes, because only the alternation is read.
++func TestGIFPlaybackInLightbox(t *testing.T) {
++	for _, size := range [][3]int{{960, 540, 60}, {320, 200, 320}} {
++		t.Run(fmt.Sprintf("%dx%dx%d", size[0], size[1], size[2]), func(t *testing.T) {
++			_, tt, name := hiddenInsert(t, size[0], size[1], size[2])
++			tt.Advance(400 * time.Millisecond)
++			label := "查看图片：" + name
++			if err := tt.Click(label); err != nil {
++				t.Fatal(err)
++			}
++			tt.Key(0, ui.KeyEnter)
++			tt.Advance(400 * time.Millisecond)
++			w, h := tt.Image().Bounds().Dx(), tt.Image().Bounds().Dy()
++			// The lightbox centers the picture over the whole window.
++			x, y := w/2, h/2
++			s := hiddenSample(tt, x, y, 50*time.Millisecond, 3)
++			if strings.Count(s, "?") == len(s) {
++				t.Fatalf("lightbox did not open over the window: center pixel read %q", s)
++			}
++			hiddenRequirePlaying(t, "GIF in the lightbox", tt, x, y)
++		})
++	}
++}
++
++// hiddenCoverApp opens a document whose cover picture is the GIF data.
++func hiddenCoverApp(t *testing.T, data []byte) (*App, *ui.Tester) {
++	t.Helper()
++	a, tt := newTestApp(t)
++	if err := os.MkdirAll(filepath.Join(root(a), "assets"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	hiddenWriteGIF(t, filepath.Join(root(a), "assets"), "banner.gif", data)
++	doc := editor.ImportMarkdown("# 封面\n\n正文")
++	doc.Cover = "assets/banner.gif"
++	encoded, err := doc.Encode()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := vault.Write(root(a), "Cover.arcmd", encoded); err != nil {
++		t.Fatal(err)
++	}
++	a.refreshTree()
++	a.open("Cover.arcmd")
++	tt.SetSize(1240, 800)
++	tt.Frame()
++	tt.Frame()
++	return a, tt
++}
++
++// hiddenCoverPoint finds a point well inside the cover: the first band
++// from the top of the window that shows one of the cover's frame colors.
++func hiddenCoverPoint(t *testing.T, tt *ui.Tester) (int, int) {
++	t.Helper()
++	tt.Frame()
++	img := tt.Image()
++	w, h := img.Bounds().Dx(), img.Bounds().Dy()
++	for _, fx := range []float64{0.6, 0.5, 0.7} {
++		x := int(float64(w) * fx)
++		for y := 0; y < h/2; y++ {
++			if hiddenClassify(img.RGBAAt(x, y)) == '?' {
++				continue
++			}
++			// The cover is at least 200 tall: step 60 into it.
++			if y+60 < h && hiddenClassify(img.RGBAAt(x, y+60)) != '?' {
++				return x, y + 60
++			}
++		}
++	}
++	t.Fatal("no cover picture in the top half of the window")
++	return 0, 0
++}
++
++// What: a recording set as the page cover plays.
++// How: writes the GIF to assets/, saves a document whose Cover is that
++// file, opens it with App.open, waits 400 ms (past the pixel-release
++// window), finds a point inside the cover by scanning the top half of the
++// window for a frame color (hiddenCoverPoint) and samples it with
++// hiddenRequirePlaying.
++// Why: the cover band in /media/issue.mp4 is a GIF and stays frozen. At base
++// two things stop it: gifFrames gives up on GIFs over its 16M pixel / 300
++// frame caps, and the page header keeps only the cover's still Bitmap
++// (headerState.coverImage). The header has to draw the frames the decoder
++// kept, so both parts must change together for this to pass.
++// Calibration: 1600×500×90 is scaled to 800×250, 18M pixels, over the pixel
++// cap; 600×200×320 is over the frame cap (built with hiddenClip, so a fix
++// that keeps fewer frames still alternates). The first is wider than the card,
++// so it is scaled down and cropped; the second is narrower, so it is scaled
++// up. Both must animate whatever the fit, and the sample point sits 60 px
++// inside the band so it stays on the picture at any scale.
++func TestGIFPlaybackAsDocumentCover(t *testing.T) {
++	for _, size := range [][3]int{{1600, 500, 90}, {600, 200, 320}} {
++		t.Run(fmt.Sprintf("%dx%dx%d", size[0], size[1], size[2]), func(t *testing.T) {
++			_, tt := hiddenCoverApp(t, hiddenClip(t, size[0], size[1], size[2]))
++			tt.Advance(400 * time.Millisecond)
++			x, y := hiddenCoverPoint(t, tt)
++			hiddenRequirePlaying(t, "GIF cover", tt, x, y)
++		})
++	}
++}
++
++func hiddenPasteApp(t *testing.T) (*App, *ui.Tester) {
++	t.Helper()
++	a, tt := dropApp(t)
++	tt.SetSize(1200, 900)
++	ed := a.doc.ed
++	end := ed.Len()
++	ed.SetSelection(end, end)
++	ed.RequestFocus = true
++	tt.Frame()
++	return a, tt
++}
++
++func hiddenPNG(t *testing.T) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	img := image.NewRGBA(image.Rect(0, 0, 160, 100))
++	for i := 0; i < len(img.Pix); i += 4 {
++		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = 30, 190, 60, 255
++	}
++	if err := png.Encode(&buf, img); err != nil {
++		t.Fatal(err)
++	}
++	return buf.Bytes()
++}
++
++func hiddenRequireAnimatedAsset(t *testing.T, a *App, tt *ui.Tester, u string, want []byte) {
++	t.Helper()
++	stored, err := os.ReadFile(hiddenAssetPath(a, u))
++	if err != nil {
++		t.Fatalf("pasted picture %q not saved: %v", u, err)
++	}
++	// The saved file must still be an animated GIF. Any way of writing it
++	// (the original bytes or a re-encode) passes; a PNG or a single-frame
++	// GIF does not. Whether it still plays is checked on screen below.
++	g, err := gif.DecodeAll(bytes.NewReader(stored))
++	if err != nil {
++		t.Fatalf("pasted picture %q is not a GIF: %v", u, err)
++	}
++	if len(g.Image) < 2 {
++		t.Fatalf("pasted picture %q kept %d frame(s); the GIF is animated", u, len(g.Image))
++	}
++	tt.Advance(400 * time.Millisecond)
++	label := "查看图片：" + path.Base(filepath.ToSlash(hiddenAssetPath(a, u)))
++	x, y := hiddenCenter(t, tt, label)
++	hiddenRequirePlaying(t, "pasted GIF", tt, x, y)
++	// Open it in the lightbox, as the video does.
++	if err := tt.Click(label); err != nil {
++		t.Fatal(err)
++	}
++	tt.Key(0, ui.KeyEnter)
++	tt.Advance(400 * time.Millisecond)
++	b := tt.Image().Bounds()
++	hiddenRequirePlaying(t, "pasted GIF in the lightbox", tt, b.Dx()/2, b.Dy()/2)
++}
++
++// What: a recording pasted from the clipboard is saved as a .gif and plays,
++// in the page and in the lightbox.
++// How: opens a document (hiddenPasteApp), puts the GIF's bytes on the
++// clipboard in its image slot (transfer.PNG, the one format the app reads
++// pictures from) and presses Cmd+V. It checks the new picture's URL ends in
++// .gif and that the file on disk decodes as an animated GIF, then
++// (hiddenRequireAnimatedAsset) samples the picture in the page and, after
++// opening it with Enter, in the lightbox.
++// Why: the last scene of /media/issue.mp4: the pasted recording is saved as
++// Pasted-image.png and is frozen when opened. At base the paste is always
++// written as a PNG of frame 0 (粘贴的图片.png), the decoder gives up on a
++// recording this size, and the viewer keeps only a still. The saved file is
++// what the decoder and the viewer later read, so the paste, decoder and
++// viewer parts must all work together for this to pass.
++// Calibration: 800×450×60 is 21.6M pixels, over the 16M cap, like the
++// recording in the video. The file check reads only what the user keeps: a
++// .gif that still animates. Saving the original bytes or re-encoding both
++// pass; a PNG of the first frame fails. Built with hiddenClip, so a fix that
++// keeps fewer frames when it plays still shows both colors.
++func TestGIFPasteRawBytesKeepsGIF(t *testing.T) {
++	a, tt := hiddenPasteApp(t)
++	data := hiddenClip(t, 800, 450, 60)
++	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, data))))
++	tt.Key(ui.Cmd, ui.KeyV)
++	tt.Frame()
++	u := hiddenLastImageURL(t, a)
++	if !strings.EqualFold(path.Ext(u), ".gif") {
++		t.Fatalf("pasted GIF saved as %q; want a .gif file", u)
++	}
++	hiddenRequireAnimatedAsset(t, a, tt, u, data)
++}
++
++// Guard (pass to pass). What: a plain picture paste still saves a PNG.
++// How: puts a PNG plus HTML naming a .gif that does not exist on the
++// clipboard, presses Cmd+V and checks the new picture's URL ends in .png.
++// Why: it keeps a fix from saving every paste as .gif, or from dropping the
++// PNG when HTML is present; this passes at base.
++func TestGIFPasteMissingLocalGIFFallsBackToPNG(t *testing.T) {
++	a, tt := hiddenPasteApp(t)
++	missing := filepath.Join(t.TempDir(), "gone", "vanished.gif")
++	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
++		t.Fatal("test file should not exist")
++	}
++	fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(missing)}).String()
++	tt.SetClipboardData(transfer.New(transfer.NewItem(
++		transfer.Bytes(transfer.PNG, hiddenPNG(t)),
++		transfer.Bytes(transfer.HTML, []byte(`<img src="`+fileURL+`">`)),
++	)))
++	tt.Key(ui.Cmd, ui.KeyV)
++	tt.Frame()
++	u := hiddenLastImageURL(t, a)
++	if !strings.EqualFold(path.Ext(u), ".png") {
++		t.Fatalf("missing local GIF: pasted %q; want the PNG snapshot", u)
++	}
++}
+diff --git a/internal/app/gif_test.go b/internal/app/gif_test.go
+deleted file mode 100644
+index c240137..0000000
+--- a/internal/app/gif_test.go
++++ /dev/null
+@@ -1,38 +0,0 @@
+-package app
+-
+-import (
+-	"bytes"
+-	"image"
+-	"image/color"
+-	"image/gif"
+-	"testing"
+-	"time"
+-)
+-
+-func TestGIFFrames(t *testing.T) {
+-	pal := color.Palette{color.Transparent, color.Black, color.White}
+-	var g gif.GIF
+-	for i := 0; i < 3; i++ {
+-		img := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
+-		img.SetColorIndex(i, i, 1)
+-		g.Image = append(g.Image, img)
+-		g.Delay = append(g.Delay, []int{5, 0, 20}[i])
+-	}
+-	var buf bytes.Buffer
+-	if err := gif.EncodeAll(&buf, &g); err != nil {
+-		t.Fatal(err)
+-	}
+-	frames, delays, ok := gifFrames(buf.Bytes())
+-	if !ok || len(frames) != 3 || delays[0] != 50*time.Millisecond || delays[1] != 100*time.Millisecond || delays[2] != 200*time.Millisecond {
+-		t.Fatal(ok, len(frames), delays)
+-	}
+-	still := gif.GIF{Image: g.Image[:1], Delay: g.Delay[:1]}
+-	buf.Reset()
+-	gif.EncodeAll(&buf, &still)
+-	if _, _, ok := gifFrames(buf.Bytes()); ok {
+-		t.Fatal("a still GIF is not animated")
+-	}
+-	if _, _, ok := gifFrames([]byte("\x89PNG")); ok {
+-		t.Fatal("not a GIF")
+-	}
+-}

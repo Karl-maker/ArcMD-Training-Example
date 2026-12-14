@@ -1,0 +1,784 @@
+diff --git a/internal/app/attachments.go b/internal/app/attachments.go
+index 8940163..8b47f66 100644
+--- a/internal/app/attachments.go
++++ b/internal/app/attachments.go
+@@ -1,6 +1,7 @@
+ package app
+ 
+ import (
++	"bytes"
+ 	"errors"
+ 	"fmt"
+ 	"io/fs"
+@@ -147,9 +148,9 @@ func (a *App) insertImages(paths []string, at int) {
+ }
+ 
+ // pasteImage saves a picture pasted from the clipboard beside the document
+-// as a PNG and inserts it at the caret, or uploads it to the configured
+-// image-host plugin when enabled.
+-func (a *App) pasteImage(png []byte) {
++// (preserving GIF bytes as .gif and otherwise saving as .png) and inserts it
++// at the caret, or uploads it to the configured image-host plugin when enabled.
++func (a *App) pasteImage(data []byte) {
+ 	if a.doc == nil || a.doc.ed.ReadOnly {
+ 		return
+ 	}
+@@ -157,16 +158,22 @@ func (a *App) pasteImage(png []byte) {
+ 	if d == nil || d.loadErr != nil || d.activeRichEditor() == nil {
+ 		return
+ 	}
++	fileName := i18n.T("粘贴的图片.png")
++	contentType := "image/png"
++	if bytes.HasPrefix(data, []byte("GIF8")) {
++		fileName = i18n.T("粘贴的图片.gif")
++		contentType = "image/gif"
++	}
+ 	if a.imageHostAutoUploadEnabled() {
+ 		a.uploadImagesViaHost(d, []pendingImage{{
+-			name:        i18n.T("粘贴的图片.png"),
++			name:        fileName,
+ 			alt:         i18n.T("粘贴的图片"),
+-			contentType: "image/png",
+-			data:        png,
++			contentType: contentType,
++			data:        data,
+ 		}}, -1)
+ 		return
+ 	}
+-	rel, err := a.writeAsset(path.Dir(d.rel), i18n.T("粘贴的图片.png"), png)
++	rel, err := a.writeAsset(path.Dir(d.rel), fileName, data)
+ 	if err != nil {
+ 		a.notify("粘贴图片失败。%v", err)
+ 		return
+diff --git a/internal/app/document.go b/internal/app/document.go
+index 3d55df4..3326f94 100644
+--- a/internal/app/document.go
++++ b/internal/app/document.go
+@@ -1911,7 +1911,7 @@ func (d *document) releaseShownImagePixels(now time.Time) {
+ 		return
+ 	}
+ 	for url, c := range d.imgCache {
+-		if c.pixelsReleased || c.loading || c.resource.Bitmap == nil || c.resource.LoadedAt.IsZero() {
++		if c.pixelsReleased || c.loading || c.resource.Bitmap == nil || len(c.resource.Frames) > 0 || c.resource.LoadedAt.IsZero() {
+ 			continue
+ 		}
+ 		if now.Sub(c.resource.LoadedAt) >= 200*time.Millisecond {
+@@ -2261,13 +2261,19 @@ func decodeImageBytes(data []byte, local bool) editor.ImageResource {
+ 			}
+ 		}
+ 	}
++	if frames, delays, gw, gh, ok := editor.DecodeGIFFrames(data); ok {
++		return editor.ImageResource{
++			Bitmap: frames[0],
++			Frames: frames,
++			Delays: delays,
++			Width:  gw,
++			Height: gh,
++			Local:  local,
++		}
++	}
+ 	if bmp, err := ui.DecodeBitmap(data); err == nil {
+ 		w, h := bmp.Size()
+-		res := editor.ImageResource{Bitmap: bmp, Width: w, Height: h, Local: local}
+-		if frames, delays, ok := gifFrames(data); ok {
+-			res.Frames, res.Delays = frames, delays
+-		}
+-		return res
++		return editor.ImageResource{Bitmap: bmp, Width: w, Height: h, Local: local}
+ 	}
+ 	if looksLikeSVG(data) {
+ 		if svg, err := ui.ParseSVG(data); err == nil {
+diff --git a/internal/app/gif.go b/internal/app/gif.go
+index 33ec9d7..c96ec9a 100644
+--- a/internal/app/gif.go
++++ b/internal/app/gif.go
+@@ -1,100 +1,16 @@
+ package app
+ 
+ import (
+-	"bytes"
+-	"image"
+-	"image/draw"
+-	"image/gif"
+ 	"time"
+ 
++	"github.com/Ciao1019/ArcMD/internal/editor"
+ 	"github.com/egoist/mygo/ui"
+ )
+ 
+-// GIF limits: larger animations show their first frame only, and high-resolution
+-// animations downscale per-frame buffers so an inline screen recording does not
+-// hold hundreds of megabytes of uncompressed RGBA in memory.
+-const (
+-	gifMaxFrames = 300
+-	gifMaxSide   = 800
+-	gifMaxPixels = 16 << 20
+-)
+-
+-func shrinkRGBA(src *image.RGBA, dw, dh int) *image.RGBA {
+-	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+-	if dw >= sw && dh >= sh {
+-		out := image.NewRGBA(image.Rect(0, 0, sw, sh))
+-		copy(out.Pix, src.Pix)
+-		return out
+-	}
+-	out := image.NewRGBA(image.Rect(0, 0, dw, dh))
+-	for y := range dh {
+-		sy := y * sh / dh
+-		srow := src.Pix[sy*src.Stride:]
+-		drow := out.Pix[y*out.Stride:]
+-		for x := range dw {
+-			sx := x * sw / dw
+-			copy(drow[x*4:x*4+4], srow[sx*4:sx*4+4])
+-		}
+-	}
+-	return out
+-}
+-
+ // gifFrames composes the frames of an animated GIF as a viewer shows them,
+-// honoring each frame's disposal, with their delays (10 ms at least, as
+-// browsers clamp faster ones). It reports false for a still picture, one
+-// that is not a GIF, or one too large to animate.
++// honoring each frame's disposal and browser delay clamping, adaptively
++// downscaling or sampling large animations within bounded memory.
+ func gifFrames(data []byte) ([]*ui.Bitmap, []time.Duration, bool) {
+-	if !bytes.HasPrefix(data, []byte("GIF8")) {
+-		return nil, nil, false
+-	}
+-	g, err := gif.DecodeAll(bytes.NewReader(data))
+-	if err != nil || len(g.Image) < 2 || len(g.Image) > gifMaxFrames {
+-		return nil, nil, false
+-	}
+-	w, h := g.Config.Width, g.Config.Height
+-	if w <= 0 || h <= 0 {
+-		return nil, nil, false
+-	}
+-	dw, dh := w, h
+-	if dw > gifMaxSide || dh > gifMaxSide {
+-		if dw >= dh {
+-			dh = max(1, dh*gifMaxSide/dw)
+-			dw = gifMaxSide
+-		} else {
+-			dw = max(1, dw*gifMaxSide/dh)
+-			dh = gifMaxSide
+-		}
+-	}
+-	if dw*dh*len(g.Image) > gifMaxPixels {
+-		return nil, nil, false
+-	}
+-	canvas := image.NewRGBA(image.Rect(0, 0, w, h))
+-	var frames []*ui.Bitmap
+-	var delays []time.Duration
+-	for i, frame := range g.Image {
+-		var previous *image.RGBA
+-		disposal := byte(0)
+-		if i < len(g.Disposal) {
+-			disposal = g.Disposal[i]
+-		}
+-		if disposal == gif.DisposalPrevious {
+-			previous = image.NewRGBA(canvas.Bounds())
+-			copy(previous.Pix, canvas.Pix)
+-		}
+-		draw.Draw(canvas, frame.Bounds(), frame, frame.Bounds().Min, draw.Over)
+-		shot := shrinkRGBA(canvas, dw, dh)
+-		frames = append(frames, ui.NewBitmap(shot))
+-		delay := 100 * time.Millisecond
+-		if i < len(g.Delay) && g.Delay[i] > 1 {
+-			delay = time.Duration(g.Delay[i]) * 10 * time.Millisecond
+-		}
+-		delays = append(delays, delay)
+-		switch disposal {
+-		case gif.DisposalBackground:
+-			draw.Draw(canvas, frame.Bounds(), image.Transparent, image.Point{}, draw.Src)
+-		case gif.DisposalPrevious:
+-			copy(canvas.Pix, previous.Pix)
+-		}
+-	}
+-	return frames, delays, true
++	frames, delays, _, _, ok := editor.DecodeGIFFrames(data)
++	return frames, delays, ok
+ }
+diff --git a/internal/editor/bookview.go b/internal/editor/bookview.go
+index 3a2fd01..8fb8bf1 100644
+--- a/internal/editor/bookview.go
++++ b/internal/editor/bookview.go
+@@ -37,6 +37,8 @@ type bookChapterEntry struct {
+ 
+ type bookBitmapEntry struct {
+ 	bmp      *ui.Bitmap
++	frames   []*ui.Bitmap
++	delays   []time.Duration
+ 	width    int
+ 	height   int
+ 	loadedAt time.Time
+@@ -536,7 +538,7 @@ func (v *BookViewer) releaseUploadedPixels(c *ui.Context) {
+ 	defer v.imgMu.Unlock()
+ 	needLater := false
+ 	for k, ent := range v.imgCache {
+-		if ent.released || ent.bmp == nil || ent.loadedAt.IsZero() {
++		if ent.released || ent.bmp == nil || len(ent.frames) > 0 || ent.loadedAt.IsZero() {
+ 			continue
+ 		}
+ 		if wait := 250*time.Millisecond - now.Sub(ent.loadedAt); wait > 0 {
+@@ -573,6 +575,8 @@ func (v *BookViewer) loadBookImage(chIdx int, src string, extLoader func(string)
+ 		}
+ 		return ImageResource{
+ 			Bitmap:   ent.bmp,
++			Frames:   ent.frames,
++			Delays:   ent.delays,
+ 			Width:    ent.width,
+ 			Height:   ent.height,
+ 			LoadedAt: ent.loadedAt,
+@@ -581,9 +585,17 @@ func (v *BookViewer) loadBookImage(chIdx int, src string, extLoader func(string)
+ 	}
+ 	v.imgMu.Unlock()
+ 
+-	bmp, err := ui.DecodeBitmap(data)
+ 	var ent bookBitmapEntry
+-	if err != nil || bmp == nil {
++	if frames, delays, gw, gh, gifOK := DecodeGIFFrames(data); gifOK {
++		ent = bookBitmapEntry{
++			bmp:      frames[0],
++			frames:   frames,
++			delays:   delays,
++			width:    gw,
++			height:   gh,
++			loadedAt: time.Now(),
++		}
++	} else if bmp, err := ui.DecodeBitmap(data); err != nil || bmp == nil {
+ 		ent = bookBitmapEntry{failed: true}
+ 	} else {
+ 		w, h := bmp.Size()
+@@ -613,6 +625,8 @@ func (v *BookViewer) loadBookImage(chIdx int, src string, extLoader func(string)
+ 	}
+ 	return ImageResource{
+ 		Bitmap:   ent.bmp,
++		Frames:   ent.frames,
++		Delays:   ent.delays,
+ 		Width:    ent.width,
+ 		Height:   ent.height,
+ 		LoadedAt: ent.loadedAt,
+diff --git a/internal/editor/clipboard.go b/internal/editor/clipboard.go
+index 4ddd2e0..6850ff0 100644
+--- a/internal/editor/clipboard.go
++++ b/internal/editor/clipboard.go
+@@ -1,6 +1,7 @@
+ package editor
+ 
+ import (
++	"os"
+ 	"slices"
+ 	"strings"
+ 
+@@ -350,10 +351,30 @@ func (e *Editor) pasteSelection(read func() string) {
+ 	text := read()
+ 	hasPNG := e.pasteImage != nil && hasFormat(transfer.PNG)
+ 	if hasPNG && !htmlSubstantive && !hasMD && !isSpreadsheetPlainText(text) {
+-		if png, ok := readFormat(transfer.PNG); ok {
+-			e.UnmarkText()
+-			e.pasteImage(png)
+-			return
++		// Browsers and chat apps often place a static 1-frame PNG snapshot
++		// alongside an HTML <img src="...gif"> when copying an animated GIF.
++		// Prefer the local .gif file or remote .gif URL when available so the
++		// animation is not flattened to a still PNG.
++		skipStaticPNG := false
++		if htmlStr != "" && !inLiteral {
++			if localGIF, isLocal, isRemote := htmlSingleGIFRef(htmlStr); isLocal {
++				if e.dropFiles != nil {
++					if info, err := os.Stat(localGIF); err == nil && info.Mode().IsRegular() {
++						e.UnmarkText()
++						e.dropFiles([]string{localGIF}, -1)
++						return
++					}
++				}
++			} else if isRemote {
++				skipStaticPNG = true
++			}
++		}
++		if !skipStaticPNG {
++			if png, ok := readFormat(transfer.PNG); ok {
++				e.UnmarkText()
++				e.pasteImage(png)
++				return
++			}
+ 		}
+ 	}
+ 	if kind != "code" && kind != "raw" && kind != "cell" && !e.Engine.CurrentStyle().Code && !e.Engine.CurrentStyle().Kbd {
+diff --git a/internal/editor/gif.go b/internal/editor/gif.go
+new file mode 100644
+index 0000000..2541241
+--- /dev/null
++++ b/internal/editor/gif.go
+@@ -0,0 +1,209 @@
++package editor
++
++import (
++	"bytes"
++	"image"
++	"image/draw"
++	"image/gif"
++	"math"
++	"time"
++
++	"github.com/egoist/mygo/ui"
++)
++
++// GIF playback budgets: large or long animations adaptively downscale and/or
++// sample frames (preserving total duration and compositing every intermediate
++// frame) so real-world screen recordings and memes keep animating within
++// bounded memory instead of silently freezing on frame 0.
++const (
++	gifMaxFrames = 300
++	gifMaxSide   = 800
++	gifMaxPixels = 32 << 20 // 32M pixels (~128 MiB RGBA upper bound across kept frames)
++	gifMaxCanvas = 64 << 20 // safety cap for single-frame decoded canvas
++)
++
++func shrinkRGBA(src *image.RGBA, dw, dh int) *image.RGBA {
++	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
++	if dw >= sw && dh >= sh {
++		out := image.NewRGBA(image.Rect(0, 0, sw, sh))
++		copy(out.Pix, src.Pix)
++		return out
++	}
++	out := image.NewRGBA(image.Rect(0, 0, dw, dh))
++	if dw == 1 || dh == 1 {
++		for y := range dh {
++			sy := y * sh / dh
++			srow := src.Pix[sy*src.Stride:]
++			drow := out.Pix[y*out.Stride:]
++			for x := range dw {
++				sx := x * sw / dw
++				copy(drow[x*4:x*4+4], srow[sx*4:sx*4+4])
++			}
++		}
++		return out
++	}
++	// Fixed-point bilinear downsampling keeps screen-recording text and UI crisp.
++	const shift = 16
++	const one = 1 << shift
++	scaleX := (int64(sw) << shift) / int64(dw)
++	scaleY := (int64(sh) << shift) / int64(dh)
++	maxSX := sw - 1
++	maxSY := sh - 1
++	for y := range dh {
++		fy := (int64(y)*scaleY + (scaleY >> 1)) - (one >> 1)
++		if fy < 0 {
++			fy = 0
++		}
++		sy0 := int(fy >> shift)
++		wy := int(fy & (one - 1))
++		sy1 := sy0 + 1
++		if sy0 >= maxSY {
++			sy0, sy1, wy = maxSY, maxSY, 0
++		}
++		iwy := one - wy
++		row0 := src.Pix[sy0*src.Stride:]
++		row1 := src.Pix[sy1*src.Stride:]
++		drow := out.Pix[y*out.Stride:]
++		for x := range dw {
++			fx := (int64(x)*scaleX + (scaleX >> 1)) - (one >> 1)
++			if fx < 0 {
++				fx = 0
++			}
++			sx0 := int(fx >> shift)
++			wx := int(fx & (one - 1))
++			sx1 := sx0 + 1
++			if sx0 >= maxSX {
++				sx0, sx1, wx = maxSX, maxSX, 0
++			}
++			iwx := one - wx
++			o00 := sx0 * 4
++			o10 := sx1 * 4
++			d := x * 4
++			for ch := range 4 {
++				top := (int(row0[o00+ch])*iwx + int(row0[o10+ch])*wx + (one >> 1)) >> shift
++				bot := (int(row1[o00+ch])*iwx + int(row1[o10+ch])*wx + (one >> 1)) >> shift
++				drow[d+ch] = uint8((top*iwy + bot*wy + (one >> 1)) >> shift)
++			}
++		}
++	}
++	return out
++}
++
++func gifCanvasSize(g *gif.GIF) (int, int) {
++	w, h := g.Config.Width, g.Config.Height
++	if w > 0 && h > 0 {
++		return w, h
++	}
++	for _, frame := range g.Image {
++		if frame == nil {
++			continue
++		}
++		b := frame.Bounds()
++		if b.Max.X > w {
++			w = b.Max.X
++		}
++		if b.Max.Y > h {
++			h = b.Max.Y
++		}
++	}
++	return w, h
++}
++
++func gifFitDimensions(w, h, keepCount int) (int, int) {
++	dw, dh := w, h
++	if dw > gifMaxSide || dh > gifMaxSide {
++		if dw >= dh {
++			dh = max(1, int(int64(dh)*gifMaxSide/int64(dw)))
++			dw = gifMaxSide
++		} else {
++			dw = max(1, int(int64(dw)*gifMaxSide/int64(dh)))
++			dh = gifMaxSide
++		}
++	}
++	if total := int64(dw) * int64(dh) * int64(keepCount); total > gifMaxPixels {
++		scale := math.Sqrt(float64(gifMaxPixels) / float64(total))
++		dw = max(1, int(math.Floor(float64(dw)*scale)))
++		dh = max(1, int(math.Floor(float64(dh)*scale)))
++		for int64(dw)*int64(dh)*int64(keepCount) > gifMaxPixels && (dw > 1 || dh > 1) {
++			if dw >= dh {
++				dw--
++			} else {
++				dh--
++			}
++		}
++	}
++	return dw, dh
++}
++
++// DecodeGIFFrames composes the frames of an animated GIF as a viewer shows them,
++// honoring each frame's disposal and browser delay clamping (<= 10 ms -> 100 ms).
++// Animations larger than the display or memory budget are adaptively downscaled
++// and/or evenly sampled (accumulating skipped delays to preserve real playback
++// speed) rather than freezing on frame 0. It returns the original logical width
++// and height along with the composed frames and delays, or ok=false for still
++// pictures or non-GIF data.
++func DecodeGIFFrames(data []byte) (frames []*ui.Bitmap, delays []time.Duration, origW, origH int, ok bool) {
++	if !bytes.HasPrefix(data, []byte("GIF8")) {
++		return nil, nil, 0, 0, false
++	}
++	g, err := gif.DecodeAll(bytes.NewReader(data))
++	if err != nil || len(g.Image) < 2 {
++		return nil, nil, 0, 0, false
++	}
++	w, h := gifCanvasSize(g)
++	if w <= 0 || h <= 0 || int64(w)*int64(h) > gifMaxCanvas {
++		return nil, nil, 0, 0, false
++	}
++	n := len(g.Image)
++	keepCount := min(n, gifMaxFrames)
++	dw, dh := gifFitDimensions(w, h, keepCount)
++
++	canvas := image.NewRGBA(image.Rect(0, 0, w, h))
++	var prevBuf *image.RGBA
++	frames = make([]*ui.Bitmap, 0, keepCount)
++	delays = make([]time.Duration, 0, keepCount)
++	lastSlot := -1
++
++	for i, frame := range g.Image {
++		if frame == nil {
++			continue
++		}
++		disposal := byte(0)
++		if i < len(g.Disposal) {
++			disposal = g.Disposal[i]
++		}
++		if disposal == gif.DisposalPrevious {
++			if prevBuf == nil {
++				prevBuf = image.NewRGBA(canvas.Bounds())
++			}
++			copy(prevBuf.Pix, canvas.Pix)
++		}
++		draw.Draw(canvas, frame.Bounds(), frame, frame.Bounds().Min, draw.Over)
++
++		delay := 100 * time.Millisecond
++		if i < len(g.Delay) && g.Delay[i] > 1 {
++			delay = time.Duration(g.Delay[i]) * 10 * time.Millisecond
++		}
++
++		slot := int(int64(i) * int64(keepCount) / int64(n))
++		if slot > lastSlot {
++			lastSlot = slot
++			shot := shrinkRGBA(canvas, dw, dh)
++			frames = append(frames, ui.NewBitmap(shot))
++			delays = append(delays, delay)
++		} else if len(delays) > 0 {
++			delays[len(delays)-1] += delay
++		}
++
++		switch disposal {
++		case gif.DisposalBackground:
++			draw.Draw(canvas, frame.Bounds(), image.Transparent, image.Point{}, draw.Src)
++		case gif.DisposalPrevious:
++			copy(canvas.Pix, prevBuf.Pix)
++		}
++	}
++	if len(frames) < 2 {
++		return nil, nil, 0, 0, false
++	}
++	return frames, delays, w, h, true
++}
+diff --git a/internal/editor/header.go b/internal/editor/header.go
+index 84b3133..08ce696 100644
+--- a/internal/editor/header.go
++++ b/internal/editor/header.go
+@@ -39,6 +39,7 @@ type headerState struct {
+ 	iconRect, coverRect ui.Rect
+ 	titleTop            float32
+ 	coverImage          *ui.Bitmap
++	coverRes            ImageResource
+ 	iconOpen, coverOpen bool
+ 	pickCover           func(done func(url string))
+ 	// moving is set while the picture cover is being repositioned, movingY
+@@ -61,7 +62,7 @@ type headerState struct {
+ // blocks start.
+ func (e *Editor) layoutHeader(o Options) float32 {
+ 	h := &e.header
+-	h.iconRect, h.coverRect, h.coverImage = ui.Rect{}, ui.Rect{}, nil
++	h.iconRect, h.coverRect, h.coverImage, h.coverRes = ui.Rect{}, ui.Rect{}, nil, ImageResource{}
+ 	if e.noteSectionChild {
+ 		return 8
+ 	}
+@@ -71,6 +72,7 @@ func (e *Editor) layoutHeader(o Options) float32 {
+ 		if !strings.HasPrefix(cover, "gradient:") {
+ 			res := e.layoutImageResource(cover, 0, o)
+ 			h.coverImage = res.Bitmap
++			h.coverRes = res
+ 			// As much of the picture as its proportions ask for, within
+ 			// bounds: a wide one whole, a tall one a band of it.
+ 			if iw, ih := res.IntrinsicSize(); iw > 0 && ih > 0 {
+@@ -139,8 +141,16 @@ func (e *Editor) paintHeader(p *ui.Painter, bounds ui.Rect) {
+ 		r.Y += bounds.Y
+ 		switch {
+ 		case h.coverImage != nil:
+-			place := coverPlace(h.coverImage, r, e.coverY())
+-			p.Clip(r, 0, func() { p.Image(h.coverImage, place, ui.Cover) })
++			bitmap := h.coverImage
++			if !e.printing && !e.reduceMotion && r.Y+r.H > bounds.Y+e.Scroll.Y && r.Y < bounds.Y+e.Scroll.Y+e.viewport {
++				frame, next := h.coverRes.frameAt(p.Now())
++				if next > 0 {
++					bitmap = frame
++					p.After(next)
++				}
++			}
++			place := coverPlace(bitmap, r, e.coverY())
++			p.Clip(r, 0, func() { p.Image(bitmap, place, ui.Cover) })
+ 		default:
+ 			colors, ok := e.page.Covers[strings.TrimPrefix(e.Doc.Cover, "gradient:")]
+ 			if !ok {
+diff --git a/internal/editor/html.go b/internal/editor/html.go
+index 7a396fc..8f683cd 100644
+--- a/internal/editor/html.go
++++ b/internal/editor/html.go
+@@ -3,6 +3,7 @@ package editor
+ import (
+ 	"net/url"
+ 	"path"
++	"path/filepath"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -201,6 +202,87 @@ func htmlHasNonImageContent(source string) bool {
+ 	return hasText || (tableCells >= 1 && !hasMedia)
+ }
+ 
++func isASCIIAlphaByte(b byte) bool {
++	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
++}
++
++func fileURLToLocalPath(raw string) (string, bool) {
++	raw = strings.TrimSpace(raw)
++	if !strings.HasPrefix(strings.ToLower(raw), "file://") {
++		return "", false
++	}
++	norm := strings.ReplaceAll(raw, `\`, "/")
++	u, err := url.Parse(norm)
++	if err != nil || !strings.EqualFold(u.Scheme, "file") {
++		return "", false
++	}
++	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
++		if len(u.Host) == 2 && isASCIIAlphaByte(u.Host[0]) && u.Host[1] == ':' {
++			return filepath.FromSlash(u.Host + u.Path), true
++		}
++		return "", false
++	}
++	p := u.Path
++	if p == "" {
++		return "", false
++	}
++	if len(p) >= 3 && p[0] == '/' && isASCIIAlphaByte(p[1]) && p[2] == ':' {
++		p = p[1:]
++	}
++	return filepath.FromSlash(p), true
++}
++
++// htmlSingleGIFRef inspects image-only clipboard HTML (such as browser or chat
++// app "Copy Image" of an animated GIF, where the clipboard also carries a
++// static single-frame PNG snapshot) and reports whether it points to a single
++// local .gif file or remote http(s) .gif URL so paste can preserve animation.
++func htmlSingleGIFRef(source string) (localPath string, isLocal, isRemote bool) {
++	root, err := html.Parse(strings.NewReader(normalizeHTMLFragment(source)))
++	if err != nil {
++		return "", false, false
++	}
++	var imgNode *html.Node
++	imgCount := 0
++	var walk func(*html.Node)
++	walk = func(n *html.Node) {
++		if imgCount > 1 {
++			return
++		}
++		if n.Type == html.ElementNode {
++			switch n.DataAtom {
++			case atom.Head, atom.Script, atom.Style, atom.Title, atom.Meta, atom.Link, atom.Noscript, atom.Template:
++				return
++			case atom.Img:
++				if !isTinyTrackingPixel(n) {
++					imgCount++
++					imgNode = n
++				}
++				return
++			}
++		}
++		for c := n.FirstChild; c != nil; c = c.NextSibling {
++			walk(c)
++			if imgCount > 1 {
++				return
++			}
++		}
++	}
++	walk(root)
++	if imgCount != 1 || imgNode == nil {
++		return "", false, false
++	}
++	src := strings.TrimSpace(attr(imgNode, "src"))
++	if p, ok := fileURLToLocalPath(src); ok && strings.EqualFold(filepath.Ext(p), ".gif") {
++		return p, true, false
++	}
++	if remote := htmlImgRemoteSrc(imgNode); remote != "" {
++		if u, err := url.Parse(remote); err == nil && strings.EqualFold(path.Ext(u.Path), ".gif") {
++			return "", false, true
++		}
++	}
++	return "", false, false
++}
++
+ // extractStyleClasses parses simple class selectors (.cls and tag.cls) from
+ // <style> blocks (such as Microsoft Excel's .xl65 and .font5 rules, including
+ // rules wrapped in <!-- ... -->). Complex selectors and @-rules are ignored.
+diff --git a/internal/editor/imageresize.go b/internal/editor/imageresize.go
+index 9a9ca71..6749f8b 100644
+--- a/internal/editor/imageresize.go
++++ b/internal/editor/imageresize.go
+@@ -196,7 +196,15 @@ func (e *Editor) imageCanvas(c *ui.Context, w, h float32) {
+ 			}
+ 		}
+ 		if v.bitmap != nil {
+-			p.Image(v.bitmap, dst, ui.Contain)
++			bitmap := v.bitmap
++			if !reduceMotion && len(v.frames) >= 2 && len(v.delays) == len(v.frames) {
++				frame, next := (ImageResource{Bitmap: v.bitmap, Frames: v.frames, Delays: v.delays}).frameAt(p.Now())
++				if next > 0 {
++					bitmap = frame
++					p.After(next)
++				}
++			}
++			p.Image(bitmap, dst, ui.Contain)
+ 		} else if svg := v.svgFor(c.Theme().Dark); svg != nil {
+ 			p.Image(svg, dst, ui.Contain)
+ 		}
+diff --git a/internal/editor/images.go b/internal/editor/images.go
+index 00a0953..ff20e35 100644
+--- a/internal/editor/images.go
++++ b/internal/editor/images.go
+@@ -190,6 +190,7 @@ func (e *Editor) EvictBitmaps() {
+ 		}
+ 	}
+ 	e.header.coverImage = nil
++	e.header.coverRes = ImageResource{}
+ 	for _, v := range e.pdfs {
+ 		if v != nil {
+ 			v.ClearBitmaps()
+@@ -293,6 +294,9 @@ func (r ImageResource) frameAt(now time.Time) (*ui.Bitmap, time.Duration) {
+ 		return r.Bitmap, 0
+ 	}
+ 	at := time.Duration(now.UnixNano()) % total
++	if at < 0 {
++		at += total
++	}
+ 	for i, d := range r.Delays {
+ 		if at < d {
+ 			return r.Frames[i], d - at
+@@ -333,6 +337,10 @@ type imageViewer struct {
+ 	origin       ui.Rect
+ 	name         string
+ 	bitmap       *ui.Bitmap
++	frames       []*ui.Bitmap
++	delays       []time.Duration
++	width        int
++	height       int
+ 	svg          *ui.SVG
+ 	svgDark      *ui.SVG
+ 	scroll       ui.ScrollState
+@@ -361,6 +369,9 @@ func (v *imageViewer) svgFor(dark bool) *ui.SVG {
+ 
+ func (v *imageViewer) intrinsicSize() (float32, float32) {
+ 	if v.bitmap != nil {
++		if v.width > 0 && v.height > 0 {
++			return float32(v.width), float32(v.height)
++		}
+ 		w, h := v.bitmap.Size()
+ 		return float32(w), float32(h)
+ 	}
+@@ -546,6 +557,7 @@ func (e *Editor) syncViewportImages(c *ui.Context, o Options) {
+ 			res := e.imageResource(cover, o)
+ 			if res.Bitmap != nil {
+ 				e.header.coverImage = res.Bitmap
++				e.header.coverRes = res
+ 			}
+ 		}
+ 	}
+@@ -623,6 +635,7 @@ func (e *Editor) syncViewportImages(c *ui.Context, o Options) {
+ 			}
+ 			if cover := e.Doc.Cover; evictSet[cover] {
+ 				e.header.coverImage = nil
++				e.header.coverRes = ImageResource{}
+ 			}
+ 			for i := range e.rows {
+ 				r := &e.rows[i]
+@@ -1083,6 +1096,10 @@ func (e *Editor) imageControls(c *ui.Context, o Options) {
+ 				open:     true,
+ 				name:     f.name,
+ 				bitmap:   bmp,
++				frames:   f.resource.Frames,
++				delays:   f.resource.Delays,
++				width:    f.resource.Width,
++				height:   f.resource.Height,
+ 				svg:      f.resource.SVGFor(false),
+ 				svgDark:  f.resource.SVGFor(true),
+ 				origin:   picture.Bounds(),
+@@ -1185,6 +1202,10 @@ func (e *Editor) imagePreview(c *ui.Context) {
+ 	v := &e.imageViewer
+ 	if !v.open || !v.hasVisual() {
+ 		v.bitmap = nil
++		v.frames = nil
++		v.delays = nil
++		v.width = 0
++		v.height = 0
+ 		v.svg = nil
+ 		v.svgDark = nil
+ 		return
+diff --git a/internal/i18n/en.go b/internal/i18n/en.go
+index 4cfe095..52dc3b0 100644
+--- a/internal/i18n/en.go
++++ b/internal/i18n/en.go
+@@ -807,6 +807,7 @@ var en = map[string]string{
+ 	"粗体":         "Bold",
+ 	"粘贴图片失败。%v":  "Couldn't paste the image. %v",
+ 	"粘贴的图片":      "Pasted image",
++	"粘贴的图片.gif":  "Pasted image.gif",
+ 	"粘贴的图片.png":  "Pasted image.png",
+ 	"系统":         "System",
+ 	"紫色":         "Purple",
