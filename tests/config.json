@@ -8,6 +8,9 @@
   ],
   "// protected_paths": "Required: repo-relative paths or git globs covering EVERY graded F2P/P2P test file. tests/** is always excluded too. Use broad test-only globs such as *_test.go and **/*_test.go to cover agent-created files outside tests/. Every test_patch.diff path must be covered here. No pattern may match a gold_patch.diff path; split inline tests first.",
   "fail_to_pass": [
+    "TestGIFPasteNativeGIFBesidePNG",
+    "TestGIFPasteNativeGIFBesidePNG/gif-then-png",
+    "TestGIFPasteNativeGIFBesidePNG/png-then-gif",
     "TestGIFPasteRawBytesKeepsGIF",
     "TestGIFPlaybackAsDocumentCover",
     "TestGIFPlaybackAsDocumentCover/1600x500x90",

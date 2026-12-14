@@ -1,9 +1,9 @@
 diff --git a/internal/app/gif_playback_hidden_test.go b/internal/app/gif_playback_hidden_test.go
 new file mode 100644
-index 0000000..b6225dd
+index 0000000..5d8ca81
 --- /dev/null
 +++ b/internal/app/gif_playback_hidden_test.go
-@@ -0,0 +1,551 @@
+@@ -0,0 +1,602 @@
 +package app
 +
 +// Grader-owned checks that animated GIFs keep playing wherever ArcMD shows
@@ -530,6 +530,57 @@ index 0000000..b6225dd
 +		t.Fatalf("pasted GIF saved as %q; want a .gif file", u)
 +	}
 +	hiddenRequireAnimatedAsset(t, a, tt, u, data)
++}
++
++// What: a GIF copied from an app that offers both the GIF file (image/gif)
++// and a still PNG of its first frame is pasted as the animated .gif.
++// How: opens a document (hiddenPasteApp) and puts one clipboard item with
++// two representations on the clipboard: the GIF's bytes as image/gif and a
++// PNG of its first frame as image/png. The subtests list them in both
++// orders, since apps differ. It presses Cmd+V, checks the new picture's URL
++// ends in .gif, and then (hiddenRequireAnimatedAsset) checks the file is an
++// animated GIF that plays in the page and in the lightbox.
++// Why: browsers and chat apps copy an animated GIF this way, as the native
++// GIF beside a PNG snapshot. The last scene of /media/issue.mp4 shows a
++// pasted recording saved as Pasted-image.png and frozen; a fix that only
++// handles GIF bytes in the PNG slot still saves the snapshot here. At base
++// the app reads only image/png, so it saves the still first frame.
++// Calibration: the same 800×450×60 hiddenClip recording as
++// TestGIFPasteRawBytesKeepsGIF (over the base decoder's 16M-pixel cap), so
++// the paste, decoder and viewer parts must all work. The PNG is a real
++// snapshot of frame 0, as a browser would offer.
++func TestGIFPasteNativeGIFBesidePNG(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		gifFirst bool
++	}{{"gif-then-png", true}, {"png-then-gif", false}} {
++		t.Run(tc.name, func(t *testing.T) {
++			a, tt := hiddenPasteApp(t)
++			data := hiddenClip(t, 800, 450, 60)
++			g, err := gif.DecodeAll(bytes.NewReader(data))
++			if err != nil {
++				t.Fatal(err)
++			}
++			var snap bytes.Buffer
++			if err := png.Encode(&snap, g.Image[0]); err != nil {
++				t.Fatal(err)
++			}
++			gifRep := transfer.Bytes(transfer.Format("image/gif"), data)
++			pngRep := transfer.Bytes(transfer.PNG, snap.Bytes())
++			item := transfer.NewItem(pngRep, gifRep)
++			if tc.gifFirst {
++				item = transfer.NewItem(gifRep, pngRep)
++			}
++			tt.SetClipboardData(transfer.New(item))
++			tt.Key(ui.Cmd, ui.KeyV)
++			tt.Frame()
++			u := hiddenLastImageURL(t, a)
++			if !strings.EqualFold(path.Ext(u), ".gif") {
++				t.Fatalf("clipboard offered image/gif and image/png: pasted %q; want the animated .gif", u)
++			}
++			hiddenRequireAnimatedAsset(t, a, tt, u, data)
++		})
++	}
 +}
 +
 +// Guard (pass to pass). What: a plain picture paste still saves a PNG.

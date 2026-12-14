@@ -259,25 +259,49 @@ index 3a2fd01..8fb8bf1 100644
  		Height:   ent.height,
  		LoadedAt: ent.loadedAt,
 diff --git a/internal/editor/clipboard.go b/internal/editor/clipboard.go
-index 4ddd2e0..6850ff0 100644
+index 4ddd2e0..03c73d5 100644
 --- a/internal/editor/clipboard.go
 +++ b/internal/editor/clipboard.go
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  package editor
  
  import (
++	"bytes"
 +	"os"
  	"slices"
  	"strings"
  
-@@ -350,10 +351,30 @@ func (e *Editor) pasteSelection(read func() string) {
+@@ -294,6 +296,9 @@ func (e *Editor) pastePlainSelection(read func() string) {
+ 	e.Buffer.ReplaceText(nil, read())
+ }
+ 
++// gifFormat is an animated picture on the clipboard as the GIF file itself.
++const gifFormat transfer.Format = "image/gif"
++
+ func (e *Editor) pasteSelection(read func() string) {
+ 	if e.ReadOnly {
+ 		return
+@@ -349,11 +354,42 @@ func (e *Editor) pasteSelection(read func() string) {
+ 	}
  	text := read()
  	hasPNG := e.pasteImage != nil && hasFormat(transfer.PNG)
- 	if hasPNG && !htmlSubstantive && !hasMD && !isSpreadsheetPlainText(text) {
+-	if hasPNG && !htmlSubstantive && !hasMD && !isSpreadsheetPlainText(text) {
 -		if png, ok := readFormat(transfer.PNG); ok {
 -			e.UnmarkText()
 -			e.pasteImage(png)
 -			return
++	hasGIF := e.pasteImage != nil && hasFormat(gifFormat)
++	if (hasPNG || hasGIF) && !htmlSubstantive && !hasMD && !isSpreadsheetPlainText(text) {
++		// An app that copies an animated GIF often offers the GIF itself
++		// (image/gif) beside a still PNG of its first frame. Take the GIF so
++		// the paste keeps its animation.
++		if hasGIF {
++			if gif, ok := readFormat(gifFormat); ok && bytes.HasPrefix(gif, []byte("GIF8")) {
++				e.UnmarkText()
++				e.pasteImage(gif)
++				return
++			}
++		}
 +		// Browsers and chat apps often place a static 1-frame PNG snapshot
 +		// alongside an HTML <img src="...gif"> when copying an animated GIF.
 +		// Prefer the local .gif file or remote .gif URL when available so the
